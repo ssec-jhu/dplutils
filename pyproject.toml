@@ -12,7 +12,7 @@ requires-python = ">=3.10"
 dependencies = [
     "pandas",
     "numpy",
-    "ray[data]>=2.60.0",
+    "ray[data]>=2.60.1",
     "pyarrow",
     "networkx",
     "cloudpickle",
