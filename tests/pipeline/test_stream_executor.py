@@ -1,11 +1,11 @@
-from collections import defaultdict
+from collections import defaultdict, deque
 
 import pandas as pd
 import pytest
 from test_suite import PipelineExecutorTestSuite
 
 from dplutils.pipeline import PipelineTask
-from dplutils.pipeline.stream import LocalSerialExecutor, StreamBatch, StreamTask
+from dplutils.pipeline.stream import LocalSerialExecutor, StreamBatch, StreamTask, deque_num_merge
 
 
 class TestStreamingExecutorDefault(PipelineExecutorTestSuite):
@@ -243,3 +243,104 @@ def test_stream_submission_ordering_evaluation_priority():
     _ = [next(p_run) for _ in range(4)]
     assert p.counts["d"] == p.counts["e"] == 6  # need to get more work, as above
     assert p.counts["b"] == p.counts["c"] == 8  # more upstream for that work
+
+
+def make_queue(lengths):
+    # data_in is consumed with pop(), so the fifo order of the queue is the
+    # reverse of insertion order - build it as the executor would
+    queue = deque()
+    for i in lengths:
+        queue.appendleft(StreamBatch(i, f"df-{i}"))
+    return queue
+
+
+@pytest.mark.parametrize(
+    "lengths,batch_size,expected",
+    [
+        # with no batch size, submit one batch at a time, if any
+        ([], None, 0),
+        ([2, 2], None, 1),
+        # nothing to do until we have at least a full batch worth of rows
+        ([], 3, 0),
+        ([1, 1], 3, 0),
+        # exact fills, whether from one batch or several
+        ([3], 3, 1),
+        ([1, 2], 3, 2),
+        ([1, 1, 1, 2], 3, 3),
+        # merging the next batch would overrun, so stop short of it even though
+        # that means submitting fewer rows than the batch size
+        ([2, 2], 3, 1),
+        ([1, 3], 3, 1),
+        ([1, 1, 3], 3, 2),
+        # a leading batch that is itself oversized can only be submitted (it is
+        # expected to have been split before getting here), never held back
+        ([5], 3, 1),
+        ([5, 1], 3, 1),
+        ([1, 1, 1, 5], 3, 3),
+    ],
+)
+def test_deque_num_merge(lengths, batch_size, expected):
+    assert deque_num_merge(make_queue(lengths), batch_size) == expected
+
+
+@pytest.mark.parametrize("lengths", [[2, 2], [1, 3], [2, 2, 2], [1, 1, 3], [3, 3]])
+def test_deque_num_merge_does_not_exceed_batch_size(lengths):
+    # for any queue of batches that are individually within the batch size, the
+    # merge must never add up to more than the batch size
+    batch_size = max(lengths)
+    num = deque_num_merge(make_queue(lengths), batch_size)
+    assert sum(lengths[:num]) <= batch_size
+
+
+@pytest.mark.parametrize("rows_per_input,batch_size", [(2, 3), (4, 3), (3, 2), (1, 2), (5, 5)])
+def test_stream_executor_submissions_do_not_exceed_batch_size(rows_per_input, batch_size):
+    # end to end check that no task is handed more rows than its batch size,
+    # including when inputs don't evenly divide into it and when the remainder
+    # of a split is left at the head of the queue
+    class MyExec(LocalSerialExecutor):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.lengths = defaultdict(list)
+
+        def task_submit(self, task, df_list):
+            self.lengths[task.name].append(sum(len(i) for i in df_list))
+            return super().task_submit(task, df_list)
+
+    def generator():
+        for i in range(6):
+            yield pd.DataFrame({"id": range(rows_per_input)})
+
+    source = PipelineTask("source", lambda x: x)
+    mid = PipelineTask("mid", lambda x: x, batch_size=batch_size)
+    p = MyExec([(source, mid)], max_batches=6, generator=generator)
+    res = [i.data for i in p.run()]
+
+    assert max(p.lengths["mid"]) <= batch_size
+    assert sum(p.lengths["mid"]) == 6 * rows_per_input  # and nothing was dropped
+    assert sum(len(i) for i in res) == 6 * rows_per_input
+
+
+@pytest.mark.parametrize("rows_per_input,batch_size", [(2, 3), (4, 3), (3, 2)])
+def test_stream_executor_source_submissions_do_not_exceed_batch_size(rows_per_input, batch_size):
+    # as above, but for source tasks, whose input queue is filled from the
+    # generator up to (and possibly past) the batch size
+    class MyExec(LocalSerialExecutor):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.lengths = []
+
+        def task_submit(self, task, df_list):
+            self.lengths.append(sum(len(i) for i in df_list))
+            return super().task_submit(task, df_list)
+
+    def generator():
+        for i in range(6):
+            yield pd.DataFrame({"id": range(rows_per_input)})
+
+    source = PipelineTask("source", lambda x: x, batch_size=batch_size)
+    p = MyExec([source], max_batches=6, generator=generator)
+    res = [i.data for i in p.run()]
+
+    assert max(p.lengths) <= batch_size
+    assert sum(p.lengths) == 6 * rows_per_input
+    assert sum(len(i) for i in res) == 6 * rows_per_input

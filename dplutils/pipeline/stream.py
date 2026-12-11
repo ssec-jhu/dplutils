@@ -412,4 +412,10 @@ def deque_num_merge(queue, batch_size):
         (idxs,) = np.where(s_accum >= batch_size)
         if len(idxs) == 0:
             return 0
-        return idxs[0] + 1
+        start_idx = int(min(idxs))
+        # We may have overrun partial split batches, but this should happen by
+        # at most 1 batch. Likewise, if we have a batch that is already larger
+        # than batch_size (unexpected), we can only submit.
+        if start_idx > 0 and s_accum[start_idx] > batch_size:
+            return start_idx
+        return start_idx + 1
