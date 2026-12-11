@@ -292,11 +292,14 @@ def test_deque_num_merge_does_not_exceed_batch_size(lengths):
     assert sum(lengths[:num]) <= batch_size
 
 
+@pytest.mark.parametrize("batched_task", ["source", "mid"])
 @pytest.mark.parametrize("rows_per_input,batch_size", [(2, 3), (4, 3), (3, 2), (1, 2), (5, 5)])
-def test_stream_executor_submissions_do_not_exceed_batch_size(rows_per_input, batch_size):
+def test_stream_executor_submissions_do_not_exceed_batch_size(rows_per_input, batch_size, batched_task):
     # end to end check that no task is handed more rows than its batch size,
     # including when inputs don't evenly divide into it and when the remainder
-    # of a split is left at the head of the queue
+    # of a split is left at the head of the queue. The batch size is applied
+    # either to the source, whose input queue is filled from the generator up
+    # to (and possibly past) it, or to a downstream task fed by the source
     class MyExec(LocalSerialExecutor):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
@@ -311,36 +314,10 @@ def test_stream_executor_submissions_do_not_exceed_batch_size(rows_per_input, ba
             yield pd.DataFrame({"id": range(rows_per_input)})
 
     source = PipelineTask("source", lambda x: x)
-    mid = PipelineTask("mid", lambda x: x, batch_size=batch_size)
-    p = MyExec([(source, mid)], max_batches=6, generator=generator)
+    mid = PipelineTask("mid", lambda x: x)
+    p = MyExec([(source, mid)], max_batches=6, generator=generator).set_config(f"{batched_task}.batch_size", batch_size)
     res = [i.data for i in p.run()]
 
-    assert max(p.lengths["mid"]) <= batch_size
-    assert sum(p.lengths["mid"]) == 6 * rows_per_input  # and nothing was dropped
-    assert sum(len(i) for i in res) == 6 * rows_per_input
-
-
-@pytest.mark.parametrize("rows_per_input,batch_size", [(2, 3), (4, 3), (3, 2)])
-def test_stream_executor_source_submissions_do_not_exceed_batch_size(rows_per_input, batch_size):
-    # as above, but for source tasks, whose input queue is filled from the
-    # generator up to (and possibly past) the batch size
-    class MyExec(LocalSerialExecutor):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self.lengths = []
-
-        def task_submit(self, task, df_list):
-            self.lengths.append(sum(len(i) for i in df_list))
-            return super().task_submit(task, df_list)
-
-    def generator():
-        for i in range(6):
-            yield pd.DataFrame({"id": range(rows_per_input)})
-
-    source = PipelineTask("source", lambda x: x, batch_size=batch_size)
-    p = MyExec([source], max_batches=6, generator=generator)
-    res = [i.data for i in p.run()]
-
-    assert max(p.lengths) <= batch_size
-    assert sum(p.lengths) == 6 * rows_per_input
+    assert max(p.lengths[batched_task]) <= batch_size
+    assert sum(p.lengths[batched_task]) == 6 * rows_per_input  # and nothing was dropped
     assert sum(len(i) for i in res) == 6 * rows_per_input
